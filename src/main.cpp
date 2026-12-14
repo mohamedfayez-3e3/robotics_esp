@@ -1,5 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
+#include <Wire.h>
+#include <Adafruit_PWMServoDriver.h>
 #include <micro_ros_platformio.h>
 
 #include <rcl/rcl.h>
@@ -44,6 +46,42 @@ std_msgs__msg__String status_msg;
 
 const size_t NUM_SERVOS = 6;
 
+// PCA9685: ROS commands are JOINT angles in degrees (URDF zero = 0).
+// Initial calibration from the arm reference firmware; verify on hardware.
+const uint8_t SDA_PIN = 21;
+const uint8_t SCL_PIN = 22;
+const uint16_t SERVO_FREQ = 50;
+const uint16_t SERVO_MIN_US = 1000;
+const uint16_t SERVO_MAX_US = 2000;
+Adafruit_PWMServoDriver pwm(0x40);
+
+struct JointConfig
+{
+    uint8_t channel;
+    int16_t minDeg;
+    int16_t maxDeg;
+    int16_t centerDeg;
+    int8_t direction;
+};
+
+const JointConfig joints[NUM_SERVOS] = {
+    {0, -90, 90, 90, +1}, // Base
+    {1, -90, 90, 90, +1}, // Shoulder
+    {2, -90, 90, 90, +1}, // Elbow
+    {3, -90, 90, 90, +1}, // Wrist pitch
+    {4, -90, 90, 90, +1}, // Wrist roll
+    {5, -45, 45, 90, +1}  // Gripper
+};
+
+bool pwm_ready = false;
+bool have_command = false;
+int32_t current_cdeg[NUM_SERVOS] = {};
+int32_t target_cdeg[NUM_SERVOS] = {};
+uint16_t last_pulse_us[NUM_SERVOS] = {};
+uint32_t last_servo_update = 0;
+const uint32_t CONTROL_PERIOD_MS = 20;
+const int32_t MAX_SPEED_DEG_S = 120;
+
 int16_t servo_buffer[NUM_SERVOS];
 
 char status_buffer[] = "ESP32 CONNECTED";
@@ -74,6 +112,70 @@ void checkError(rcl_ret_t result, const char *operation)
 }
 
 // ============================================
+// PCA9685 helpers
+// ============================================
+
+bool setupServos()
+{
+    Wire.begin(SDA_PIN, SCL_PIN);
+    if (!pwm.begin())
+    {
+        Serial.println("[ERROR] PCA9685 not found at 0x40");
+        return false;
+    }
+    Wire.setClock(100000);
+    pwm.setPWMFreq(SERVO_FREQ);
+    delay(10);
+    // Do not command a home position on boot. Wait for a valid ROS message.
+    Serial.println("[OK] PCA9685 initialized");
+    return true;
+}
+
+int16_t clampJoint(size_t i, int16_t angle)
+{
+    if (angle < joints[i].minDeg) return joints[i].minDeg;
+    if (angle > joints[i].maxDeg) return joints[i].maxDeg;
+    return angle;
+}
+
+void writeJoint(size_t i, int32_t joint_cdeg)
+{
+    int32_t servo_cdeg = joints[i].centerDeg * 100L +
+                         joints[i].direction * joint_cdeg;
+    if (servo_cdeg < 0) servo_cdeg = 0;
+    if (servo_cdeg > 18000) servo_cdeg = 18000;
+
+    uint16_t pulse_us = SERVO_MIN_US +
+        (servo_cdeg * (SERVO_MAX_US - SERVO_MIN_US) + 9000) / 18000;
+
+    if (pulse_us != last_pulse_us[i])
+    {
+        pwm.writeMicroseconds(joints[i].channel, pulse_us);
+        last_pulse_us[i] = pulse_us;
+    }
+}
+
+void updateServos()
+{
+    if (!pwm_ready || !have_command || !agent_connected) return;
+    uint32_t now = millis();
+    uint32_t dt = now - last_servo_update;
+    if (dt < CONTROL_PERIOD_MS) return;
+    last_servo_update = now;
+    if (dt > 100) dt = 100;
+
+    const int32_t max_step = MAX_SPEED_DEG_S * (int32_t)dt / 10;
+    for (size_t i = 0; i < NUM_SERVOS; i++)
+    {
+        int32_t step = target_cdeg[i] - current_cdeg[i];
+        if (step > max_step) step = max_step;
+        if (step < -max_step) step = -max_step;
+        current_cdeg[i] += step;
+        writeJoint(i, current_cdeg[i]);
+    }
+}
+
+// ============================================
 // 6. Subscriber Callback
 // ============================================
 
@@ -83,9 +185,16 @@ void servoCallback(const void *msgin)
         (const std_msgs__msg__Int16MultiArray *)msgin;
 
     // Check number of received angles
-    if (msg->data.size != NUM_SERVOS)
+    if (msg == nullptr || msg->data.data == nullptr ||
+        msg->data.size != NUM_SERVOS || msg->layout.data_offset != 0)
     {
         Serial.println("[ERROR] Expected 6 servo angles");
+        return;
+    }
+
+    if (!pwm_ready)
+    {
+        Serial.println("[ERROR] Command ignored: PCA9685 unavailable");
         return;
     }
 
@@ -100,7 +209,24 @@ void servoCallback(const void *msgin)
         Serial.print(i + 1);
         Serial.print(": ");
         Serial.print(msg->data.data[i]);
+        const int16_t applied = clampJoint(i, msg->data.data[i]);
+        target_cdeg[i] = (int32_t)applied * 100;
+        Serial.print(" deg -> target ");
+        Serial.print(applied);
         Serial.println(" deg");
+    }
+
+    if (!have_command)
+    {
+        // Physical positions are unknown without feedback. The first command
+        // establishes the initial setpoints; use a safe pose when commissioning.
+        for (size_t i = 0; i < NUM_SERVOS; i++)
+        {
+            current_cdeg[i] = target_cdeg[i];
+            writeJoint(i, current_cdeg[i]);
+        }
+        last_servo_update = millis();
+        have_command = true;
     }
 
     Serial.println("============================");
@@ -253,8 +379,10 @@ void setup()
 
     Serial.println();
     Serial.println("================================");
-    Serial.println("ESP32 micro-ROS WiFi Test");
+    Serial.println("ESP32 micro-ROS WiFi Servo Controller");
     Serial.println("================================");
+
+    pwm_ready = setupServos();
 
     Serial.println("Connecting to WiFi...");
 
@@ -329,6 +457,10 @@ void loop()
             ESP.restart();
         }
     }
+
+    // Apply the latest targets at 50 Hz via I2C.
+    // On connection loss the existing reconnect path restarts the ESP32.
+    updateServos();
 
     // Publish connection status every 2 seconds
     if (millis() - last_status >= 2000)
