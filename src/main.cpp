@@ -18,7 +18,7 @@ char ssid[] = "asu";
 char password[] = "asu12345";
 
 // Ubuntu Laptop IP Address
-IPAddress agent_ip(10.121.73.46);
+IPAddress agent_ip(10, 121, 73, 46);
 
 const size_t agent_port = 8888;
 
